@@ -857,6 +857,169 @@ def test_compression_level(compression):
     assert len(weakly_compressed_buf) > len(strongly_compressed_buf)
 
 
+class _BrotliBitWriter:
+    # Minimal LSB-first bit writer to hand-craft brotli streams (RFC 7932)
+
+    def __init__(self):
+        self._bits = []
+
+    def write(self, nbits, value):
+        for i in range(nbits):
+            self._bits.append((value >> i) & 1)
+
+    @property
+    def bit_length(self):
+        return len(self._bits)
+
+    def simple_prefix_code(self, alphabet_bits, symbol):
+        # HSKIP = 1 (simple prefix code) with NSYM = 1: the only symbol
+        # is coded with zero bits
+        self.write(2, 1)
+        self.write(2, 0)
+        self.write(alphabet_bits, symbol)
+
+    def getvalue(self):
+        bits = self._bits + [0] * (-len(self._bits) % 8)
+        out = bytearray()
+        for i in range(0, len(bits), 8):
+            byte = 0
+            for j in range(8):
+                byte |= bits[i + j] << j
+            out.append(byte)
+        return bytes(out)
+
+
+def _brotli_literal_block_switch_stream(padding):
+    # A meta-block with a single literal block type whose literals run past
+    # the 2**24 literal block length, so the decoder has to switch literal
+    # blocks although there is no other block type to switch to.
+    w = _BrotliBitWriter()
+    w.write(1, 1)
+    w.write(3, 7)                 # WBITS = 24
+    # 1-byte uncompressed meta-block: moves the ring buffer position off
+    # zero, so that the 2**24 literals below wrap the ring buffer while the
+    # meta-block length is still valid and end before the next flush
+    w.write(1, 0)                 # ISLAST = 0
+    w.write(2, 0)                 # MNIBBLES = 4
+    w.write(16, 0)                # MLEN - 1 = 0
+    w.write(1, 1)                 # ISUNCOMPRESSED = 1
+    w.write(-w.bit_length % 8, 0)
+    w.write(8, ord("x"))
+    # Compressed meta-block
+    w.write(1, 1)                 # ISLAST = 1
+    w.write(1, 0)                 # ISLASTEMPTY = 0
+    w.write(2, 2)                 # MNIBBLES = 6
+    w.write(24, (1 << 24) - 1)    # MLEN - 1
+    w.write(1, 0)                 # NBLTYPESL = 1
+    w.write(1, 0)                 # NBLTYPESI = 1
+    w.write(1, 0)                 # NBLTYPESD = 1
+    w.write(2, 0)                 # NPOSTFIX = 0
+    w.write(4, 0)                 # NDIRECT = 0
+    w.write(2, 0)                 # context mode
+    w.write(1, 0)                 # NTREESL = 1
+    w.write(1, 0)                 # NTREESD = 1
+    w.simple_prefix_code(8, ord("A"))
+    # Insert-and-copy code 504: insert length 22594 + 24 extra bits, copy
+    # length 2, explicit distance
+    w.simple_prefix_code(10, 504)
+    # Distance code 0: last distance (4)
+    w.simple_prefix_code(6, 0)
+    # Command 1: 2**24 - 3 literals and a 2-byte copy
+    w.write(24, (1 << 24) - 3 - 22594)
+    # Command 2: more literals than the 3 left in the literal block
+    w.write(24, 0)
+    return w.getvalue() + b"\x00" * padding
+
+
+def _brotli_empty_commands_stream(num_command_block_types, padding):
+    # A meta-block with 2**24 + 1 commands that copy nothing: each one
+    # refers to the 4-byte static dictionary word 0 with transform 34
+    # ("omit first 4"). They exhaust the 2**24 block length of the single
+    # distance block type and, with one command block type, of the command
+    # block type as well.
+    num_commands = (1 << 24) + 1
+    w = _BrotliBitWriter()
+    w.write(1, 1)
+    w.write(3, 7)                 # WBITS = 24
+    w.write(1, 1)                 # ISLAST = 1
+    w.write(1, 0)                 # ISLASTEMPTY = 0
+    w.write(2, 0)                 # MNIBBLES = 4
+    w.write(16, 0)                # MLEN - 1 = 0
+    w.write(1, 0)                 # NBLTYPESL = 1
+    if num_command_block_types == 1:
+        w.write(1, 0)             # NBLTYPESI = 1
+    else:
+        w.write(1, 1)
+        w.write(3, 0)             # NBLTYPESI = 2
+        w.simple_prefix_code(2, 0)
+        # Block count code 25: 16625 + 24 extra bits
+        w.simple_prefix_code(5, 25)
+        # The first command block outlasts the distance block
+        w.write(24, (1 << 24) + 1024 - 16625)
+    w.write(1, 0)                 # NBLTYPESD = 1
+    w.write(2, 3)                 # NPOSTFIX = 3
+    w.write(4, 0)                 # NDIRECT = 0
+    w.write(2, 0)                 # context mode
+    w.write(1, 0)                 # NTREESL = 1
+    w.write(1, 0)                 # NTREESD = 1
+    w.simple_prefix_code(8, ord("A"))
+    for _ in range(num_command_block_types):
+        # Insert-and-copy code 130: no literals, copy length 4, explicit
+        # distance
+        w.simple_prefix_code(10, 130)
+    # Distance code 176: 32737 + (11 extra bits << NPOSTFIX)
+    w.simple_prefix_code(9, 176)
+    # Distance 34817 at position 0: static dictionary word 0 of length 4,
+    # transform 34
+    extra = (34817 - 32737) >> 3
+    while w.bit_length % 8:
+        w.write(11, extra)
+        num_commands -= 1
+    head = w.getvalue()
+    block = _BrotliBitWriter()
+    for _ in range(8):
+        block.write(11, extra)
+    tail = _BrotliBitWriter()
+    for _ in range(num_commands % 8):
+        tail.write(11, extra)
+    return (head + block.getvalue() * (num_commands // 8) +
+            tail.getvalue() + b"\x00" * padding)
+
+
+def _brotli_stream_decompress(data):
+    with pa.CompressedInputStream(pa.BufferReader(data), "brotli") as stream:
+        return stream.read()
+
+
+# The padding makes the decoder take its fast path, which ignored the
+# failed block switch and looped forever
+@pytest.mark.parametrize("padding", [0, 64])
+def test_brotli_decompress_invalid_literal_block_switch(padding):
+    # CVE-2026-111497
+    if not Codec.is_available("brotli"):
+        pytest.skip("brotli support is not built")
+
+    data = _brotli_literal_block_switch_stream(padding)
+    with pytest.raises(IOError):
+        pa.decompress(data, (1 << 24) + 64, codec="brotli")
+    with pytest.raises(IOError, match="BLOCK_SWITCH"):
+        _brotli_stream_decompress(data)
+
+
+@pytest.mark.parametrize("num_command_block_types", [1, 2],
+                         ids=["command", "distance"])
+def test_brotli_decompress_invalid_block_switch(num_command_block_types):
+    # CVE-2026-111497
+    if not Codec.is_available("brotli"):
+        pytest.skip("brotli support is not built")
+
+    data = _brotli_empty_commands_stream(num_command_block_types, 64)
+    with pytest.raises(IOError):
+        pa.decompress(data, 1024, codec="brotli")
+    with pytest.raises(IOError, match="BLOCK_SWITCH"):
+        _brotli_stream_decompress(data)
+
+
 def test_buffer_memoryview_is_immutable():
     val = b'some data'
 
